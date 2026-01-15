@@ -1,0 +1,219 @@
+/**
+ * Godot LSP 代理
+ *
+ * 核心代理类，负责：
+ * 1. 通过 stdio 接收来自编辑器的 LSP 请求
+ * 2. 通过 TCP 连接到 Godot LSP 服务器
+ * 3. 双向转发消息
+ */
+
+import * as net from 'net';
+import { MessageBuffer, encodeMessage } from './message-buffer';
+import { log, setDebug } from './logger';
+
+export interface ProxyOptions {
+  host: string;
+  port: number;
+  debug?: boolean;
+}
+
+export class GodotLspProxy {
+  private options: ProxyOptions;
+  private socket: net.Socket | null = null;
+  private stdinBuffer: MessageBuffer;
+  private socketBuffer: MessageBuffer;
+  private connected = false;
+  private pendingMessages: string[] = [];
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private shuttingDown = false;
+
+  constructor(options: ProxyOptions) {
+    this.options = options;
+    this.stdinBuffer = new MessageBuffer();
+    this.socketBuffer = new MessageBuffer();
+
+    if (options.debug) {
+      setDebug(true);
+    }
+  }
+
+  /**
+   * 启动代理
+   */
+  start(): void {
+    log.info(`Godot LSP Proxy 启动中...`);
+    log.info(`目标服务器: ${this.options.host}:${this.options.port}`);
+
+    this.setupStdio();
+    this.connectToGodot();
+
+    // 处理进程退出
+    process.on('SIGINT', () => this.shutdown());
+    process.on('SIGTERM', () => this.shutdown());
+  }
+
+  /**
+   * 设置 stdio 处理
+   */
+  private setupStdio(): void {
+    process.stdin.setEncoding('utf8');
+
+    process.stdin.on('data', (data: string | Buffer) => {
+      this.stdinBuffer.append(data);
+      this.processStdinMessages();
+    });
+
+    process.stdin.on('end', () => {
+      log.info('stdin 已关闭');
+      this.shutdown();
+    });
+
+    process.stdin.on('error', (err) => {
+      log.error('stdin 错误:', err.message);
+    });
+  }
+
+  /**
+   * 处理来自 stdin 的消息
+   */
+  private processStdinMessages(): void {
+    let message: string | null;
+    while ((message = this.stdinBuffer.tryReadMessage()) !== null) {
+      log.debug('收到来自编辑器的消息:', message.substring(0, 200));
+      this.forwardToGodot(message);
+    }
+  }
+
+  /**
+   * 连接到 Godot LSP 服务器
+   */
+  private connectToGodot(): void {
+    if (this.shuttingDown) return;
+
+    log.info(`正在连接到 Godot LSP 服务器 ${this.options.host}:${this.options.port}...`);
+
+    this.socket = new net.Socket();
+
+    this.socket.on('connect', () => {
+      log.info('已连接到 Godot LSP 服务器');
+      this.connected = true;
+
+      // 发送待处理的消息
+      while (this.pendingMessages.length > 0) {
+        const msg = this.pendingMessages.shift()!;
+        this.sendToSocket(msg);
+      }
+    });
+
+    this.socket.on('data', (data: Buffer) => {
+      this.socketBuffer.append(data);
+      this.processSocketMessages();
+    });
+
+    this.socket.on('close', () => {
+      log.warn('与 Godot LSP 服务器的连接已关闭');
+      this.connected = false;
+      this.socket = null;
+      this.scheduleReconnect();
+    });
+
+    this.socket.on('error', (err) => {
+      log.error('Socket 错误:', err.message);
+      this.connected = false;
+    });
+
+    this.socket.connect(this.options.port, this.options.host);
+  }
+
+  /**
+   * 处理来自 Godot 的消息
+   */
+  private processSocketMessages(): void {
+    let message: string | null;
+    while ((message = this.socketBuffer.tryReadMessage()) !== null) {
+      log.debug('收到来自 Godot 的消息:', message.substring(0, 200));
+      this.forwardToEditor(message);
+    }
+  }
+
+  /**
+   * 转发消息到 Godot
+   */
+  private forwardToGodot(message: string): void {
+    // 检查是否是 shutdown 请求
+    try {
+      const parsed = JSON.parse(message);
+      if (parsed.method === 'shutdown') {
+        log.info('收到 shutdown 请求');
+      }
+      if (parsed.method === 'exit') {
+        log.info('收到 exit 通知');
+        this.shutdown();
+        return;
+      }
+    } catch (e) {
+      // 忽略解析错误
+    }
+
+    if (this.connected && this.socket) {
+      this.sendToSocket(message);
+    } else {
+      log.debug('连接未就绪，消息已加入队列');
+      this.pendingMessages.push(message);
+    }
+  }
+
+  /**
+   * 发送消息到 socket
+   */
+  private sendToSocket(message: string): void {
+    if (this.socket && this.connected) {
+      const encoded = encodeMessage(message);
+      this.socket.write(encoded);
+    }
+  }
+
+  /**
+   * 转发消息到编辑器
+   */
+  private forwardToEditor(message: string): void {
+    const encoded = encodeMessage(message);
+    process.stdout.write(encoded);
+  }
+
+  /**
+   * 安排重连
+   */
+  private scheduleReconnect(): void {
+    if (this.shuttingDown) return;
+    if (this.reconnectTimer) return;
+
+    log.info('将在 3 秒后尝试重新连接...');
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connectToGodot();
+    }, 3000);
+  }
+
+  /**
+   * 关闭代理
+   */
+  private shutdown(): void {
+    if (this.shuttingDown) return;
+    this.shuttingDown = true;
+
+    log.info('正在关闭代理...');
+
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    if (this.socket) {
+      this.socket.destroy();
+      this.socket = null;
+    }
+
+    process.exit(0);
+  }
+}

@@ -1,0 +1,108 @@
+/**
+ * 测试脚本 - 验证与 Godot LSP 服务器的连接
+ */
+
+import * as net from 'net';
+import { MessageBuffer, encodeMessage } from './message-buffer';
+
+const HOST = '127.0.0.1';
+const PORT = 6005;
+
+console.log(`正在连接到 Godot LSP 服务器 ${HOST}:${PORT}...`);
+
+const socket = new net.Socket();
+const buffer = new MessageBuffer();
+
+socket.on('connect', () => {
+  console.log('已连接！发送 initialize 请求...\n');
+
+  // 发送 LSP initialize 请求
+  const initRequest = {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: {
+      processId: process.pid,
+      capabilities: {},
+      rootUri: 'file:///e:/talk',
+      workspaceFolders: null,
+    },
+  };
+
+  const message = JSON.stringify(initRequest);
+  const encoded = encodeMessage(message);
+  socket.write(encoded);
+});
+
+socket.on('data', (data: Buffer) => {
+  buffer.append(data);
+
+  let message: string | null;
+  while ((message = buffer.tryReadMessage()) !== null) {
+    console.log('收到响应:');
+    try {
+      const parsed = JSON.parse(message);
+      console.log(JSON.stringify(parsed, null, 2));
+
+      // 如果收到 initialize 响应，发送 initialized 通知
+      if (parsed.id === 1 && parsed.result) {
+        console.log('\n服务器能力:');
+        console.log('- 补全:', parsed.result.capabilities?.completionProvider ? '支持' : '不支持');
+        console.log('- 悬停:', parsed.result.capabilities?.hoverProvider ? '支持' : '不支持');
+        console.log('- 定义跳转:', parsed.result.capabilities?.definitionProvider ? '支持' : '不支持');
+        console.log('- 引用查找:', parsed.result.capabilities?.referencesProvider ? '支持' : '不支持');
+        console.log('- 文档符号:', parsed.result.capabilities?.documentSymbolProvider ? '支持' : '不支持');
+
+        // 发送 initialized 通知
+        const initializedNotification = {
+          jsonrpc: '2.0',
+          method: 'initialized',
+          params: {},
+        };
+        socket.write(encodeMessage(JSON.stringify(initializedNotification)));
+
+        console.log('\n测试成功！Godot LSP 服务器工作正常。');
+        console.log('3 秒后关闭连接...');
+
+        setTimeout(() => {
+          // 发送 shutdown 请求
+          const shutdownRequest = {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'shutdown',
+            params: null,
+          };
+          socket.write(encodeMessage(JSON.stringify(shutdownRequest)));
+        }, 3000);
+      }
+
+      if (parsed.id === 2) {
+        // shutdown 响应，发送 exit
+        const exitNotification = {
+          jsonrpc: '2.0',
+          method: 'exit',
+          params: null,
+        };
+        socket.write(encodeMessage(JSON.stringify(exitNotification)));
+        socket.end();
+      }
+    } catch (e) {
+      console.log('原始消息:', message);
+    }
+  }
+});
+
+socket.on('error', (err) => {
+  console.error('连接错误:', err.message);
+  console.log('\n请确保:');
+  console.log('1. Godot 编辑器已打开');
+  console.log('2. LSP 服务器正在端口', PORT, '上运行');
+  process.exit(1);
+});
+
+socket.on('close', () => {
+  console.log('连接已关闭');
+  process.exit(0);
+});
+
+socket.connect(PORT, HOST);

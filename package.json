@@ -1,0 +1,24 @@
+{
+  "name": "godot-lsp-proxy",
+  "version": "1.0.0",
+  "description": "LSP proxy for Godot GDScript - bridges stdio to Godot's TCP LSP server",
+  "main": "dist/index.js",
+  "bin": {
+    "godot-lsp-proxy": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "ts-node src/index.ts"
+  },
+  "keywords": ["godot", "gdscript", "lsp", "language-server"],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.0.0",
+    "ts-node": "^10.9.0"
+  },
+  "dependencies": {
+    "vscode-jsonrpc": "^8.2.0"
+  }
+}
