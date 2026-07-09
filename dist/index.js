@@ -24,6 +24,12 @@ const proxy = new proxy_1.GodotLspProxy({
     host: args.host,
     port: args.port,
     debug: args.debug,
+    idleTimeoutMs: args.idleTimeoutMs,
+    retryBaseMs: args.retryBaseMs,
+    retryMaxMs: args.retryMaxMs,
+    maxRetries: args.maxRetries,
+    initializeMaxRetries: args.initializeMaxRetries,
+    eager: args.eager,
 });
 proxy.start();
 logger_1.log.info('Godot LSP Proxy 已启动');

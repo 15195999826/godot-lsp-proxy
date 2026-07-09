@@ -15,6 +15,29 @@
 └─────────────┘                └─────────────────┘                └─────────────────┘
 ```
 
+## 连接策略（v1.1 懒连接）
+
+Godot 的 GDScript LSP 服务器硬编码最多允许 **8 个客户端**（`LSP_MAX_CLIENTS`），超限的连接会被
+accept 后立即踢掉，并在 Godot 编辑器里刷 `Max client limits reached` 报错。当多个编辑器/AI 会话
+（如多个 Claude Code 终端）同时挂着代理时，旧版"启动即连、终身占用 + 3 秒盲目重连"的策略会把
+槽位挤爆并造成报错刷屏。
+
+v1.1 起代理默认采用懒连接：
+
+- **按需建连**：启动时不连接 Godot，首条需要应答的消息到来才建连
+- **空闲即断**：无在途请求且无待发消息超过 `--idle-timeout`（默认 60 秒）后主动断开，
+  把槽位让给其他会话
+- **无感重连**：重连后自动重放 `initialize` 握手与已打开文档（重放应答由代理吞掉，
+  编辑器完全无感知）
+- **指数退避**：连接失败按 3s→6s→12s→… 退避（上限 60s），超过重试预算后对挂起请求
+  回复 JSON-RPC 错误（-32803）并彻底静默，直到有新请求再尝试
+- **诊断缓存**：`textDocument/diagnostic`（pull 模式）始终由本地缓存应答，断开期间也可用
+
+净效果：无论开多少个会话，稳态下只有正在活跃使用 LSP 的少数会话占用槽位，
+Godot 不再刷 `Max client limits reached`。
+
+需要旧行为时用 `--eager`（启动即连且不做空闲断开）。
+
 ## 安装
 
 ```bash
@@ -44,7 +67,33 @@ node dist/index.js --debug
 
 # 完整选项
 node dist/index.js --host 127.0.0.1 --port 6005 --debug
+
+# 调整空闲断开时间为 120 秒（0 = 禁用空闲断开）
+node dist/index.js --port 6005 --idle-timeout 120
+
+# 恢复 v1.0 行为（启动即连接、不做空闲断开）
+node dist/index.js --port 6005 --eager
 ```
+
+全部选项见 `godot-lsp-proxy --help`。
+
+### 在 Claude Code 插件中配置（.lsp.json）
+
+```json
+{
+  "gdscript": {
+    "command": "C:\\PROGRA~1\\nodejs\\npx.cmd",
+    "args": ["github:15195999826/godot-lsp-proxy", "--port", "6005"],
+    "extensionToLanguage": {
+      ".gd": "gdscript"
+    }
+  }
+}
+```
+
+> 注意：`npx github:...` 会缓存已安装的版本（`%LocalAppData%\npm-cache\_npx\`），
+> 仓库更新后需删除对应缓存目录才会拉取新版。用 `npx github:15195999826/godot-lsp-proxy --version`
+> 可确认实际运行的版本。
 
 ### 在 OpenCode 中配置
 
