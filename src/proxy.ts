@@ -10,6 +10,16 @@
 import * as net from 'net';
 import { MessageBuffer, encodeMessage } from './message-buffer';
 import { log, setDebug } from './logger';
+import { normalizeMessage } from './uri-normalizer';
+import { normalizeFileUri } from './uri-normalizer';
+
+interface MessageSummary {
+  direction: 'editor->godot' | 'godot->editor';
+  sizeBytes: number;
+  method?: string;
+  id?: number | string | null;
+  type: 'request' | 'notification' | 'response' | 'unknown';
+}
 
 export interface ProxyOptions {
   host: string;
@@ -26,6 +36,70 @@ export class GodotLspProxy {
   private pendingMessages: string[] = [];
   private reconnectTimer: NodeJS.Timeout | null = null;
   private shuttingDown = false;
+  private diagnosticCache = new Map<string, { items: unknown[] }>();
+
+  private summarizeMessage(message: string, direction: MessageSummary['direction']): MessageSummary {
+    const summary: MessageSummary = {
+      direction,
+      sizeBytes: Buffer.byteLength(message, 'utf8'),
+      type: 'unknown',
+    };
+
+    try {
+      const parsed = JSON.parse(message);
+      summary.method = parsed.method;
+      summary.id = parsed.id ?? null;
+
+      if (parsed.method && typeof parsed.id !== 'undefined') {
+        summary.type = 'request';
+      } else if (parsed.method) {
+        summary.type = 'notification';
+      } else if (typeof parsed.id !== 'undefined') {
+        summary.type = 'response';
+      }
+    } catch (error) {
+    }
+
+    return summary;
+  }
+
+  private logMessageSummary(message: string, direction: MessageSummary['direction']): void {
+    if (!this.options.debug) {
+      return;
+    }
+
+    const summary = this.summarizeMessage(message, direction);
+    const method = summary.method ?? '-';
+    log.info(`[${summary.direction}] ${summary.type} ${method}`);
+  }
+
+  private normalizeDiagnosticUri(uri: string): string {
+    const normalized = normalizeFileUri(uri);
+    return normalized.replace(/file:\/\/\/([A-Za-z])%3A/gi, 'file:///$1:');
+  }
+
+  private logDiagnosticsIfPresent(message: string): void {
+    try {
+      const parsed = JSON.parse(message);
+      if (parsed.method !== 'textDocument/publishDiagnostics') {
+        return;
+      }
+
+      const uri = parsed.params?.uri ?? 'unknown';
+      const diagnostics = Array.isArray(parsed.params?.diagnostics)
+        ? parsed.params.diagnostics
+        : [];
+
+      if (typeof uri === 'string') {
+        const cacheKey = this.normalizeDiagnosticUri(uri);
+        this.diagnosticCache.set(cacheKey, { items: diagnostics });
+      }
+
+      log.info(`[godot->editor] publishDiagnostics ${uri} (${diagnostics.length})`);
+    } catch (error) {
+    }
+  }
+
 
   constructor(options: ProxyOptions) {
     this.options = options;
@@ -73,16 +147,57 @@ export class GodotLspProxy {
     });
   }
 
-  /**
-   * 处理来自 stdin 的消息
-   */
+  private tryHandlePullDiagnostics(message: string): boolean {
+    let parsed: any;
+    try {
+      parsed = JSON.parse(message);
+    } catch (error) {
+      return false;
+    }
+
+    if (parsed.method !== 'textDocument/diagnostic') {
+      return false;
+    }
+
+    const id = parsed.id;
+    if (typeof id === 'undefined') {
+      return false;
+    }
+
+    const uri = parsed.params?.textDocument?.uri;
+    const cacheKey = typeof uri === 'string' ? this.normalizeDiagnosticUri(uri) : null;
+    const diagnostics = cacheKey
+      ? this.diagnosticCache.get(cacheKey)?.items ?? []
+      : [];
+
+    const response = {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        kind: 'full',
+        items: diagnostics,
+      },
+    };
+
+    log.info(`[editor->godot] textDocument/diagnostic handled locally (${cacheKey ?? 'unknown'})`);
+    this.forwardToEditor(JSON.stringify(response));
+    return true;
+  }
+
+
   private processStdinMessages(): void {
     let message: string | null;
     while ((message = this.stdinBuffer.tryReadMessage()) !== null) {
+      const handled = this.tryHandlePullDiagnostics(message);
+      if (handled) {
+        continue;
+      }
+      this.logMessageSummary(message, 'editor->godot');
       log.debug('收到来自编辑器的消息:', message.substring(0, 200));
       this.forwardToGodot(message);
     }
   }
+
 
   /**
    * 连接到 Godot LSP 服务器
@@ -131,6 +246,8 @@ export class GodotLspProxy {
   private processSocketMessages(): void {
     let message: string | null;
     while ((message = this.socketBuffer.tryReadMessage()) !== null) {
+      this.logMessageSummary(message, 'godot->editor');
+      this.logDiagnosticsIfPresent(message);
       log.debug('收到来自 Godot 的消息:', message.substring(0, 200));
       this.forwardToEditor(message);
     }
@@ -140,9 +257,29 @@ export class GodotLspProxy {
    * 转发消息到 Godot
    */
   private forwardToGodot(message: string): void {
-    // 检查是否是 shutdown 请求
+    let normalizedMessage = normalizeMessage(message);
+
     try {
-      const parsed = JSON.parse(message);
+      const parsed = JSON.parse(normalizedMessage);
+
+      if (parsed.method === 'textDocument/didOpen') {
+        const languageId = parsed.params?.textDocument?.languageId;
+        if (languageId === 'plaintext') {
+          parsed.params.textDocument.languageId = 'gdscript';
+          normalizedMessage = JSON.stringify(parsed);
+          log.info('已修正 languageId: plaintext -> gdscript');
+        }
+      }
+
+      if (parsed.method === 'textDocument/didChange') {
+        const languageId = parsed.params?.textDocument?.languageId;
+        if (languageId === 'plaintext') {
+          parsed.params.textDocument.languageId = 'gdscript';
+          normalizedMessage = JSON.stringify(parsed);
+          log.info('已修正 didChange languageId: plaintext -> gdscript');
+        }
+      }
+
       if (parsed.method === 'shutdown') {
         log.info('收到 shutdown 请求');
       }
@@ -156,10 +293,10 @@ export class GodotLspProxy {
     }
 
     if (this.connected && this.socket) {
-      this.sendToSocket(message);
+      this.sendToSocket(normalizedMessage);
     } else {
       log.debug('连接未就绪，消息已加入队列');
-      this.pendingMessages.push(message);
+      this.pendingMessages.push(normalizedMessage);
     }
   }
 
@@ -169,6 +306,9 @@ export class GodotLspProxy {
   private sendToSocket(message: string): void {
     if (this.socket && this.connected) {
       const encoded = encodeMessage(message);
+      log.debug('发送到 Godot LSP 服务器:', {
+        bytes: encoded.length,
+      });
       this.socket.write(encoded);
     }
   }
@@ -178,6 +318,9 @@ export class GodotLspProxy {
    */
   private forwardToEditor(message: string): void {
     const encoded = encodeMessage(message);
+    log.debug('发送到编辑器 stdout:', {
+      bytes: encoded.length,
+    });
     process.stdout.write(encoded);
   }
 

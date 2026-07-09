@@ -46,6 +46,10 @@ Godot LSP Proxy - 桥接 stdio 和 Godot TCP LSP 服务器
   --debug, -d     启用调试日志
   --help, -h      显示帮助信息
 
+日志:
+  日志输出到 logs/ 目录，每次启动都会新建文件。
+
+
 示例:
   godot-lsp-proxy
   godot-lsp-proxy --port 6005

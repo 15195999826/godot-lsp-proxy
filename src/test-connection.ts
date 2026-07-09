@@ -3,15 +3,62 @@
  */
 
 import * as net from 'net';
+import * as fs from 'fs';
+import * as path from 'path';
 import { MessageBuffer, encodeMessage } from './message-buffer';
 
 const HOST = '127.0.0.1';
 const PORT = 6005;
 
+const argv = process.argv.slice(2);
+const fileArgIndex = argv.indexOf('--file');
+const filePath = fileArgIndex !== -1 ? argv[fileArgIndex + 1] : undefined;
+const hasFile = typeof filePath === 'string' && filePath.length > 0;
+const rootDir = hasFile ? path.dirname(filePath) : 'e:/talk';
+const rootUri = `file:///${rootDir.replace(/\\/g, '/')}`;
+
 console.log(`正在连接到 Godot LSP 服务器 ${HOST}:${PORT}...`);
+if (hasFile) {
+  console.log(`测试文件: ${filePath}`);
+}
+
 
 const socket = new net.Socket();
 const buffer = new MessageBuffer();
+
+let didOpenSent = false;
+
+function maybeSendDidOpen(): void {
+  if (!hasFile || didOpenSent) {
+    return;
+  }
+
+  if (!fs.existsSync(filePath)) {
+    console.error(`找不到文件: ${filePath}`);
+    return;
+  }
+
+  const content = fs.readFileSync(filePath, 'utf8');
+  const fileUri = `file:///${filePath.replace(/\\/g, '/')}`;
+
+  const didOpen = {
+    jsonrpc: '2.0',
+    method: 'textDocument/didOpen',
+    params: {
+      textDocument: {
+        uri: fileUri,
+        languageId: 'gdscript',
+        version: 1,
+        text: content,
+      },
+    },
+  };
+
+  console.log('发送 textDocument/didOpen');
+  socket.write(encodeMessage(JSON.stringify(didOpen)));
+  didOpenSent = true;
+}
+
 
 socket.on('connect', () => {
   console.log('已连接！发送 initialize 请求...\n');
@@ -24,8 +71,8 @@ socket.on('connect', () => {
     params: {
       processId: process.pid,
       capabilities: {},
-      rootUri: 'file:///e:/talk',
-      workspaceFolders: null,
+      rootUri,
+      workspaceFolders: [{ name: 'workspace', uri: rootUri }],
     },
   };
 
@@ -44,6 +91,11 @@ socket.on('data', (data: Buffer) => {
       const parsed = JSON.parse(message);
       console.log(JSON.stringify(parsed, null, 2));
 
+      if (parsed.method === 'textDocument/publishDiagnostics') {
+        const count = Array.isArray(parsed.params?.diagnostics) ? parsed.params.diagnostics.length : 0;
+        console.log(`收到诊断: ${parsed.params?.uri} (${count})`);
+      }
+
       // 如果收到 initialize 响应，发送 initialized 通知
       if (parsed.id === 1 && parsed.result) {
         console.log('\n服务器能力:');
@@ -60,6 +112,8 @@ socket.on('data', (data: Buffer) => {
           params: {},
         };
         socket.write(encodeMessage(JSON.stringify(initializedNotification)));
+
+        maybeSendDidOpen();
 
         console.log('\n测试成功！Godot LSP 服务器工作正常。');
         console.log('3 秒后关闭连接...');
@@ -97,6 +151,9 @@ socket.on('error', (err) => {
   console.log('\n请确保:');
   console.log('1. Godot 编辑器已打开');
   console.log('2. LSP 服务器正在端口', PORT, '上运行');
+  if (!hasFile) {
+    console.log('3. 可选: 使用 --file <path> 测试诊断');
+  }
   process.exit(1);
 });
 

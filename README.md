@@ -43,7 +43,7 @@ node dist/index.js --port 6005
 node dist/index.js --debug
 
 # 完整选项
-node dist/index.js --host 127.0.0.1 --port 6008 --debug
+node dist/index.js --host 127.0.0.1 --port 6005 --debug
 ```
 
 ### 在 OpenCode 中配置
@@ -98,7 +98,7 @@ args = ["path/to/godot-lsp-proxy/dist/index.js"]
 
 ## 端口说明
 
-- Godot 4.x: 默认端口 `6008`
+- Godot 4.x: 默认端口 `6005`
 - Godot 3.x: 默认端口 `6005`
 
 如果连接失败，请检查 Godot 编辑器是否已打开，或尝试切换端口。
@@ -120,7 +120,7 @@ args = ["path/to/godot-lsp-proxy/dist/index.js"]
 ### 连接失败
 
 1. 确保 Godot 编辑器已打开
-2. 检查端口是否正确（Godot 4 用 6008，Godot 3 用 6005）
+2. 检查端口是否正确（Godot 4 用 6005，Godot 3 用 6005）
 3. 使用 `--debug` 参数查看详细日志
 
 ### 日志位置

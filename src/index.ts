@@ -17,6 +17,7 @@
 
 import { GodotLspProxy } from './proxy';
 import { parseArgs } from './args';
+import { getLogFilePath, log } from './logger';
 
 const args = parseArgs(process.argv.slice(2));
 
@@ -27,3 +28,9 @@ const proxy = new GodotLspProxy({
 });
 
 proxy.start();
+
+log.info('Godot LSP Proxy 已启动');
+log.info(`日志文件路径: ${getLogFilePath()}`);
+
+console.error(`日志文件: ${getLogFilePath()}`);
+
